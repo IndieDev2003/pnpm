@@ -138,11 +138,23 @@ fn is_pnpm_bin_entry(path: &Path) -> bool {
     let prefix = head[..read]
         .strip_prefix(b"\xEF\xBB\xBF")
         .unwrap_or(&head[..read]);
-    prefix.starts_with(b"#!/bin/sh\n# Resolve $0 through symlinks")
+    if prefix.starts_with(b"#!/bin/sh\n# Resolve $0 through symlinks")
         || prefix.starts_with(b"#!/bin/sh\nbasedir=")
         || prefix.starts_with(b"@SETLOCAL\r\n")
         || prefix.starts_with(b"@IF EXIST")
+        || prefix.starts_with(b"@GOTO :pnpm\r\n")
         || prefix.starts_with(b"#!/usr/bin/env pwsh\n$basedir=")
+    {
+        return true;
+    }
+    prefix.starts_with(b"#!/usr/bin/env node\n") && is_wasm_shim(path, meta.len())
+}
+
+const MAX_WASM_SHIM_BYTES: u64 = 64 * 1024;
+
+fn is_wasm_shim(path: &Path, len: u64) -> bool {
+    len <= MAX_WASM_SHIM_BYTES
+        && std::fs::read_to_string(path).is_ok_and(|content| content.contains("// pnpm-wasm-shim="))
 }
 
 fn strip_suffix_ignore_ascii_case<'name>(name: &'name str, suffix: &str) -> Option<&'name str> {
@@ -178,4 +190,30 @@ pub(super) fn is_claimed(name: &str, provided: &HashSet<String>, windows: bool) 
 
 pub(super) fn normalize(name: &str, windows: bool) -> String {
     if windows { name.to_lowercase() } else { name.to_owned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_pnpm_bin_entry;
+
+    #[test]
+    fn recognizes_replaced_cmd_and_wasm_shims() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let replaced_cmd = dir.path().join("pnpm.cmd");
+        std::fs::write(&replaced_cmd, "@GOTO :pnpm\r\n@REM pad\r\n:pnpm\r\n@SETLOCAL\r\n").unwrap();
+        assert!(is_pnpm_bin_entry(&replaced_cmd));
+
+        let wasm_shim = dir.path().join("tool");
+        std::fs::write(
+            &wasm_shim,
+            "#!/usr/bin/env node\n// pnpm-wasm-shim={\"target\":\"../tool/cli.js\"}\n",
+        )
+        .unwrap();
+        assert!(is_pnpm_bin_entry(&wasm_shim));
+
+        let plain_node_script = dir.path().join("custom");
+        std::fs::write(&plain_node_script, "#!/usr/bin/env node\nconsole.log('hi')\n").unwrap();
+        assert!(!is_pnpm_bin_entry(&plain_node_script));
+    }
 }
